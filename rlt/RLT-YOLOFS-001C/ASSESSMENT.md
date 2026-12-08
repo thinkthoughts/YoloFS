@@ -24,9 +24,9 @@ Each claim carries one class:
 
 | ID | Area | Finding | Class | Reproducibility | Upstream PR candidate |
 |---|---|---|---|---|---|
-| **F1** | C03 | `open(path, O_ACCMODE)` (access mode 3) increments `staging.fd_count` and is never decremented; snapshot/travel/restore then return `-EBUSY` for the rest of the mount | SOURCE + EXECUTED (mode-3 semantics on host kernel) + PREDICTED | Deterministic, 3 syscalls | **Primary** |
-| F2 | C02/C03 | A `MAP_SHARED`+`PROT_WRITE` mapping outlives `close(fd)`; after a snapshot, stores through it mutate the snapshot-retained store inode | SOURCE + PREDICTED | Deterministic | Yes (needs design discussion) |
-| F3 | C04/C05 | Failed TRAVEL leaves kernel view = base and kernel gen = journal gen + 1 with no T record; contradicts "position and runtime gen never drift" | SOURCE + PREDICTED | Deterministic via base drift | Yes |
+| **F1** | C03 | `open(path, O_ACCMODE)` (access mode 3) increments `staging.fd_count` and is never decremented; snapshot/travel/restore then return `-EBUSY` for the rest of the mount | SOURCE + **EXECUTED on VPS (§12)** | Deterministic, 3 syscalls | **Primary** |
+| F2 | C02/C03 | A `MAP_SHARED`+`PROT_WRITE` mapping outlives `close(fd)`; after a snapshot, stores through it mutate the snapshot-retained store inode | SOURCE + **EXECUTED on VPS (§12)** | Deterministic | Yes (needs design discussion) |
+| F3 | C04/C05 | Failed TRAVEL leaves kernel view = base and kernel gen = journal gen + 1 with no T record; contradicts "position and runtime gen never drift" | SOURCE + **EXECUTED on VPS (§12)** (view divergence); gen drift PREDICTED | Deterministic via base drift | Yes |
 | F4 | C04 | SNAPSHOT discards the P-append result, reports success, and clears `dirty` | SOURCE | Needs journal write failure | Yes (one-line) |
 | F5 | C04 | A short journal append leaves torn bytes; the next record merges with them | SOURCE + EXECUTED (parser consequence) | Parser: deterministic; kernel: needs ENOSPC | Yes |
 | F6 | C02 | create/mkdir/symlink journal S and stamp `staging_gen` outside `staging.sem`; a concurrent snapshot can fall between them | SOURCE + PLAUSIBLE | Race | Yes (small) |
@@ -347,3 +347,34 @@ Expected at the PIN: `accmode3_open_close_leaves_snapshot_available` FAIL (EBUSY
 4. **F2, F6** — need maintainer input on mmap accounting and create-path locking cost.
 
 RLT infrastructure stays on `rlt-yolofs-001`; upstream branches carry only docs, tests and kernel changes.
+
+## 12. VPS replay record — 2026-12-08
+
+Performed by Dan Hawkley on `srv838187`; output relayed to the assessor.
+
+| Item | Value |
+|---|---|
+| Kernel | `6.8.0-138-generic` |
+| Checkout | `rlt-yolofs-001` fast-forwarded `8848c24..18d63d0`; HEAD `18d63d0b8f9cea3f2acb78748191ab6c00fb8c25` |
+| Working tree before patch | `git status --short` empty |
+| Patch sha256 | `52396fc075be691587d68e6b3efa17d4db8b5a160270ad09660539db41497e3d` (matches §9) |
+| `make test-unit` | `297 passed; 0 failed` (incl. both `rlt_yolofs_001c_probe` parser tests) |
+| Module | built for 6.8.0-138-generic, installed to `/lib/modules/6.8.0-138-generic/extra/yolofs.ko`, loaded by `yolo reload`, unloaded by `yolo unload` |
+| E2E filter `rlt_yolofs_001c` | `running 3 tests` → `0 passed; 3 failed; 586 filtered out` |
+
+Observed failures (each matches the §10 prediction):
+
+| Probe | Panic site | Observed |
+|---|---|---|
+| `accmode3_open_close_leaves_snapshot_available` | `test_rlt_yolofs_001c.rs:37` | `yolo: ioctl SNAPSHOT: EBUSY: Device or resource busy` |
+| `failed_travel_keeps_view_and_gen_aligned_with_journal` | `test_rlt_yolofs_001c.rs:108` | `left: "base content\n"` / `right: "live\n"` |
+| `shared_writable_mapping_cannot_mutate_snapshot_content` | `test_rlt_yolofs_001c.rs:80` | `snapshot-retained inode 1 mutated through a mapping`, `left: "X1\n"` / `right: "v1\n"` |
+
+Evidence-class updates:
+
+- **F1** — CONFIRMED on the target kernel. An access-mode-3 open/close leaves `fd_count` raised; the subsequent snapshot returns `-EBUSY`.
+- **F2** — CONFIRMED. The snapshot succeeded while a writable shared mapping existed, and a store through it changed snapshot-retained store inode 1 from `v1` to `X1`.
+- **F3** — view divergence CONFIRMED: after the failed travel the mount shows base content while the journal's live view holds `live`. The gen-drift assertion sits after the panic site and stays PREDICTED; a separate probe isolating it is a candidate follow-up.
+- F4, F5 (kernel side), F6 — unchanged (SOURCE / PLAUSIBLE); this replay exercised none of them.
+
+Notes: `make install` runs `cargo fmt` and `cargo clippy --fix --allow-dirty` on the checkout (Makefile); the pre-patch `git status` was clean, and the probes compiled from the patched tree as recorded. Cargo reported one manifest warning (`unused dependency tempfile`), unrelated to this assessment.
