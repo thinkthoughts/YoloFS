@@ -26,7 +26,7 @@ Each claim carries one class:
 |---|---|---|---|---|---|
 | **F1** | C03 | `open(path, O_ACCMODE)` (access mode 3) increments `staging.fd_count` and is never decremented; snapshot/travel/restore then return `-EBUSY` for the rest of the mount | SOURCE + **EXECUTED on VPS (§12)** | Deterministic, 3 syscalls | **Primary** |
 | F2 | C02/C03 | A `MAP_SHARED`+`PROT_WRITE` mapping outlives `close(fd)`; after a snapshot, stores through it mutate the snapshot-retained store inode | SOURCE + **EXECUTED on VPS (§12)** | Deterministic | Yes (needs design discussion) |
-| F3 | C04/C05 | Failed TRAVEL leaves kernel view = base and kernel gen = journal gen + 1 with no T record; contradicts "position and runtime gen never drift" | SOURCE + **EXECUTED on VPS (§12)** (view divergence); gen drift PREDICTED | Deterministic via base drift | Yes |
+| F3 | C04/C05 | Failed TRAVEL leaves kernel gen = journal gen + 1 with no T record, contradicting "position and runtime gen never drift". The clean-base fallback itself is **specified upstream behaviour** (§13) | Gen drift PREDICTED; fallback EXECUTED and upstream-tested | Deterministic via base drift | Narrowed: gen drift + live-content question |
 | F4 | C04 | SNAPSHOT discards the P-append result, reports success, and clears `dirty` | SOURCE | Needs journal write failure | Yes (one-line) |
 | F5 | C04 | A short journal append leaves torn bytes; the next record merges with them | SOURCE + EXECUTED (parser consequence) | Parser: deterministic; kernel: needs ENOSPC | Yes |
 | F6 | C02 | create/mkdir/symlink journal S and stamp `staging_gen` outside `staging.sem`; a concurrent snapshot can fall between them | SOURCE + PLAUSIBLE | Race | Yes (small) |
@@ -241,7 +241,7 @@ yolo snapshot s2                        # prints "snapshot 3"; journal position 
 
 A write to `hello.txt` after the failed travel COWs from base and appends `S(hello.txt, m, b:…)`, which supersedes ino k in the journal's live segment; the `"live\n"` content then sits in no reachable marker.
 
-**Coverage.** `tests/cli/test_travel.rs` (42 tests) and `tests/internals/test_travel.rs` (15 tests) cover successful travel and `travel_nonexistent_fails` (CLI-side rejection, before the ioctl). No test exercises an inject failure.
+**Coverage (corrected, §13).** `tests/cli/test_travel.rs:1151-1191` `failed_travel_injection_falls_back_to_clean_base` exercises exactly this inject failure and asserts the clean-base fallback plus a working `abort`. The gen-drift consequence and post-failure writes have no coverage.
 **Proposed test.** `failed_travel_keeps_view_and_gen_aligned_with_journal` (in the patch).
 **Fix direction.** Restore the pre-travel view on inject failure (re-inject the journal's current tree, or validate all redirects/inos before quiescing), and append T before publishing; keep gen monotone (the existing icache rationale) while making the journal record the bump, or document the drift and have the CLI resynchronise via RESTORE after a failed travel.
 
@@ -378,3 +378,42 @@ Evidence-class updates:
 - F4, F5 (kernel side), F6 — unchanged (SOURCE / PLAUSIBLE); this replay exercised none of them.
 
 Notes: `make install` runs `cargo fmt` and `cargo clippy --fix --allow-dirty` on the checkout (Makefile); the pre-patch `git status` was clean, and the probes compiled from the patched tree as recorded. Cargo reported one manifest warning (`unused dependency tempfile`), unrelated to this assessment.
+
+## 13. Correction — F3 scope (2026-12-08)
+
+The F1 full-suite run on the VPS listed `cli::test_travel::failed_travel_injection_falls_back_to_clean_base ... ok`. That upstream test (`tests/cli/test_travel.rs:1151-1191`) builds the same base-drift scenario as probe F3 and **asserts** that a failed travel leaves the clean base view, drops entries injected before the failure, and keeps `abort` working. The fallback is therefore specified upstream behaviour, matching the code comment at `kmod/ioctl.c:570-572`.
+
+Consequences for this assessment:
+
+- §6.4's coverage statement ("No test exercises an inject failure") was wrong; corrected above. The assessor's earlier search used the term `drift`, which matched that file, and the match went unread.
+- The F3 probe's first assertion (`mount shows "live"` after a failed travel) tests against the upstream specification. Its observed failure confirms the specified fallback, and is withdrawn as evidence of a defect.
+- What remains of F3:
+  1. **Gen drift (PREDICTED).** After the failed travel the kernel gen exceeds the journal's marker count by one, contradicting `docs/staging.md:657-658`. A dedicated probe should assert this alone: failed travel → `yolo snapshot s2` → printed gen equals the journal position.
+  2. **Live-segment content after fallback (question for maintainers).** The upstream test ends with `abort`. A user who instead keeps writing in the base view supersedes the unsnapshotted live edits in the journal. Whether the intended recovery path is "abort or travel again" is a documentation question, framed as such for upstream.
+- F1 and F2 stand unchanged.
+
+## 14. F1 upstream candidate — branch `fix/fd-count-accmode3` (2026-12-08)
+
+Branch from `main` at `8848c24`; commit `7b3fcf8`. Changes: `docs/staging.md` (fd_count row, `yolo_release` pseudocode), `kmod/yolofs.h` (`bool counted` in `yolo_file_info`), `kmod/file.c` (open records the counted state; release decrements on that record), `tests/cli/test_ioctl_errors.rs` (`snapshot_succeeds_after_accmode3_open_close`). No RLT files on the branch.
+
+VPS evidence (Dan Hawkley, `srv838187`, 6.8.0-138-generic, fresh clone at `7b3fcf8`):
+
+| Gate | Procedure | Result |
+|---|---|---|
+| Failing test before fix | branch tests + `kmod/` and `docs/` restored to `8848c24`; module rebuilt and loaded | `snapshot_succeeds_after_accmode3_open_close ... FAILED` — `ioctl SNAPSHOT: EBUSY` |
+| Fix builds | `kmod/` and `docs/` back to `7b3fcf8`, `git status --short` empty; `make test` | `yolofs.ko` built, all ten objects compiled, MODPOST and link clean |
+| Full suite with fix | `make test` | unit `295 passed`; e2e `587 passed; 0 failed` (new test included) |
+
+Environment note: the kbuild reported "the compiler differs from the one used to build the kernel" (`x86_64-linux-gnu-gcc-12` vs `gcc-12`, both 12.3.0-1ubuntu1~22.04.3) — same version, different driver name.
+
+### 14.1 AGENTS.md five-way review of `7b3fcf8` (parallel sub-agents)
+
+| Reviewer | Result | Disposition |
+|---|---|---|
+| Bugs & correctness | No blockers; every fd_count increment/decrement pair balances on all paths, including VFS failures after `->open` | — |
+| Code quality | Should-fix: replace `bool *counted` out-parameter with one assignment in `yolo_open` via a shared predicate; should-fix: test should also assert EBUSY while the mode-3 fd is open | Applied in `80af366` |
+| Doc consistency | Should-fix: `staging.md` still said the file struct carries zero staging fields (lines 123-125, 162-171); nits on invariant 1, pseudocode, `yolofs.h` fd_count comment, `file.c:27` comment | Applied in `80af366` |
+| Missing tests | Should-add: base-file slow COW path (busy while open, success after close); stale-inode re-COW followed by travel. Optional: `O_TRUNC` + abort | Should-adds applied in `80af366`; optional deferred |
+| Plan adherence | No active plan covers this area; bug fix, gates met; existing tests unmodified | — |
+
+`80af366` status: `cargo fmt --check` clean; e2e test crate compiles; no new clippy findings in `tests/cli/test_ioctl_errors.rs`. **Kernel build and test run on the VPS pending** for `80af366`.
