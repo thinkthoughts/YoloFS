@@ -416,4 +416,6 @@ Environment note: the kbuild reported "the compiler differs from the one used to
 | Missing tests | Should-add: base-file slow COW path (busy while open, success after close); stale-inode re-COW followed by travel. Optional: `O_TRUNC` + abort | Should-adds applied in `80af366`; optional deferred |
 | Plan adherence | No active plan covers this area; bug fix, gates met; existing tests unmodified | — |
 
-`80af366` status: `cargo fmt --check` clean; e2e test crate compiles; no new clippy findings in `tests/cli/test_ioctl_errors.rs`. **Kernel build and test run on the VPS pending** for `80af366`.
+`80af366` status: `cargo fmt --check` clean; e2e test crate compiles; no new clippy findings in `tests/cli/test_ioctl_errors.rs`.
+
+VPS run of `80af366` (`make test`, 6.8.0-138-generic, relayed by Dan Hawkley 2026-12-08): unit `295 passed`; e2e `589 passed; 0 failed` (587 prior + 2 new), including `snapshot_succeeds_after_accmode3_open_close`, `snapshot_succeeds_after_accmode3_open_close_base_file`, `travel_succeeds_after_accmode3_open_close_stale_inode`. F1 candidate ready for upstream submission.
