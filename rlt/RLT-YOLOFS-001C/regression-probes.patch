@@ -1,0 +1,163 @@
+diff --git a/tests/internals/mod.rs b/tests/internals/mod.rs
+index c1d5895..351b444 100644
+--- a/tests/internals/mod.rs
++++ b/tests/internals/mod.rs
+@@ -18,3 +18,4 @@ mod test_snapshot;
+ mod test_symlink;
+ mod test_travel;
+ mod test_write;
++mod test_rlt_yolofs_001c;
+diff --git a/tests/internals/test_rlt_yolofs_001c.rs b/tests/internals/test_rlt_yolofs_001c.rs
+new file mode 100644
+index 0000000..c8d5925
+--- /dev/null
++++ b/tests/internals/test_rlt_yolofs_001c.rs
+@@ -0,0 +1,116 @@
++// RLT-YOLOFS-001C — proposed regression tests (assessment probe, PIN 8848c24).
++//
++// Each test encodes the invariant the specification states. At the PIN the
++// assessment predicts each one FAILS; none has been executed against a loaded
++// module.
++
++use super::helpers::{ino_for, inode_path, journal, markers, tree};
++use crate::helpers::YoloSession;
++use std::ffi::CString;
++use std::fs;
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::io::AsRawFd;
++
++fn cpath(p: &std::path::Path) -> CString {
++    CString::new(p.as_os_str().as_bytes()).unwrap()
++}
++
++/// F1 (C03). open(2) access mode 3 (O_ACCMODE) checks read+write permission
++/// but grants neither FMODE_READ nor FMODE_WRITE. yolo_open_staged() counts
++/// the open by f_flags; yolo_release() uncounts by FMODE_WRITE. Closing every
++/// fd must return staging_fd_count to zero, so the snapshot must succeed.
++#[test]
++fn accmode3_open_close_leaves_snapshot_available() {
++    let s = YoloSession::new().expect("session setup");
++    fs::write(s.mnt_path("hello.txt"), "modified\n").expect("write");
++
++    let p = cpath(&s.mnt_path("hello.txt"));
++    let fd = unsafe { libc::open(p.as_ptr(), libc::O_ACCMODE) };
++    assert!(
++        fd >= 0,
++        "open(O_ACCMODE): {}",
++        std::io::Error::last_os_error()
++    );
++    assert_eq!(unsafe { libc::close(fd) }, 0);
++
++    s.cli(&["snapshot", "after-close"])
++        .expect("snapshot must succeed once every fd is closed");
++}
++
++/// F2 (C02/C03). A MAP_SHARED|PROT_WRITE mapping outlives close(fd). Content
++/// retained by a snapshot must remain unchanged after that snapshot, so either
++/// the snapshot refuses while the mapping exists, or stores through the
++/// mapping leave the snapshot-retained inode unchanged.
++#[test]
++fn shared_writable_mapping_cannot_mutate_snapshot_content() {
++    let s = YoloSession::new().expect("session setup");
++    fs::write(s.mnt_path("hello.txt"), "v1\n").expect("write v1");
++    let id_v1 = ino_for(&tree(&s), "/hello.txt");
++
++    let f = fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open(s.mnt_path("hello.txt"))
++        .expect("open rw");
++    let len = 3usize;
++    let map = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            len,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            f.as_raw_fd(),
++            0,
++        )
++    };
++    assert_ne!(map, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
++    drop(f); // fd closed; mapping remains
++
++    let (snap_ok, _, _) = s.cli_output(&["snapshot", "s1"]).unwrap();
++    if snap_ok {
++        unsafe {
++            *(map as *mut u8) = b'X';
++            libc::msync(map, len, libc::MS_SYNC);
++        }
++        assert_eq!(
++            fs::read_to_string(inode_path(&s, id_v1)).unwrap(),
++            "v1\n",
++            "snapshot-retained inode {id_v1} mutated through a mapping"
++        );
++    }
++    unsafe { libc::munmap(map, len) };
++}
++
++/// F3 (C04/C05). A travel whose injection fails must leave the mount showing
++/// the journal-derived live view, and the kernel gen must stay equal to the
++/// journal's marker count (docs/staging.md "Gen = position").
++#[test]
++fn failed_travel_keeps_view_and_gen_aligned_with_journal() {
++    let s = YoloSession::new().expect("session setup");
++
++    // Snapshot 1 holds a redirect moved.txt -> <base>/multi.txt.
++    fs::rename(s.mnt_path("multi.txt"), s.mnt_path("moved.txt")).expect("rename");
++    s.cli(&["snapshot", "s1"]).expect("snapshot s1");
++
++    // Live segment edit.
++    fs::write(s.mnt_path("hello.txt"), "live\n").expect("live write");
++
++    // Base drift: the redirect target disappears outside the mount.
++    fs::remove_file(s.base_path("multi.txt")).expect("base drift");
++
++    let (travel_ok, _, _) = s.cli_output(&["travel", "1"]).unwrap();
++    if !travel_ok {
++        assert_eq!(
++            fs::read_to_string(s.mnt_path("hello.txt")).unwrap(),
++            "live\n",
++            "failed travel must leave the journal's live view mounted"
++        );
++        let out = s.cli_stderr(&["snapshot", "s2"]).expect("snapshot s2");
++        // markers() includes the phantom "(initial)" marker at index 0.
++        let g = markers(&journal(&s)).len() - 1;
++        assert!(
++            out.contains(&format!("snapshot {g} ")),
++            "kernel gen drifted from journal position {g}: {out}"
++        );
++    }
++}
+diff --git a/user/journal/parse.rs b/user/journal/parse.rs
+index 04c6311..b730317 100644
+--- a/user/journal/parse.rs
++++ b/user/journal/parse.rs
+@@ -421,3 +421,27 @@ mod tests {
+         ));
+     }
+ }
++
++#[cfg(test)]
++mod rlt_yolofs_001c_probe {
++    use super::*;
++
++    /// Kernel journal_write() returns -EIO on a short kernel_write() but leaves
++    /// the partial bytes in place. Model: torn S prefix, then a complete S.
++    #[test]
++    fn torn_stage_prefix_drops_next_complete_record() {
++        let data = b"S\0/pa\0S\0/b\x003\0a\n";
++        let r = parse(data).unwrap();
++        // Observed behaviour is recorded by the assertion below.
++        assert!(r.is_empty(), "records: {r:?}");
++    }
++
++    /// Torn P prefix followed by a complete S record.
++    #[test]
++    fn torn_snapshot_prefix_absorbs_next_record() {
++        let data = b"P\0na\0S\0/b\x003\0a\n";
++        let r = parse(data).unwrap();
++        assert_eq!(r.len(), 1, "records: {r:?}");
++        assert!(matches!(&r[0], Record::Marker(Marker::Snapshot { .. })), "{r:?}");
++    }
++}
